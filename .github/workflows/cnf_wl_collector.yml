@@ -2,32 +2,50 @@ name: CNF/WL Collector
 
 on:
   schedule:
-    - cron: '20 5 * * *'   # 05:20 UTC = 10:50 AM IST, daily (gated below)
+    - cron: '20 5 * * *'   # 05:20 UTC = 10:50 AM IST, daily (gated below). GitHub often starts it hours late.
   workflow_dispatch:        # manual trigger anytime
 
 permissions:
   contents: write
 
+# Never run two collections at once (a delayed run could overlap the next trigger).
+concurrency:
+  group: cnf-wl-collector
+  cancel-in-progress: false
+
 jobs:
-  # Gate: run only every 3rd day from the fixed start date (2026-09-08).
+  # Gate: run only when the newest GOOD snapshot is 3+ days old (or on manual trigger).
+  # Based on what is actually in the repo, so a delayed or failed run is retried automatically
+  # and never silently skipped. Also fixes one date for the whole run (even across midnight UTC).
   check_day:
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.gate.outputs.run }}
+      run_date: ${{ steps.gate.outputs.run_date }}
     steps:
-      - name: Every-3rd-day gate
+      - uses: actions/checkout@v4
+      - name: Gate
         id: gate
         run: |
-          START=$(date -u -d '2026-09-08' +%s)
-          NOW=$(date -u +%s)
-          DAYS=$(( (NOW - START) / 86400 ))
+          TODAY=$(date -u +%F)
+          echo "run_date=$TODAY" >> "$GITHUB_OUTPUT"
+          # newest merged daily file larger than 2 KB (header-only files do not count)
+          LAST=$(find data/daily_collected/cnf_wl -maxdepth 1 -name 'cnf_wl_????-??-??.csv.gz' -size +2k 2>/dev/null | sort | tail -1 | sed -E 's/.*cnf_wl_([0-9]{4}-[0-9]{2}-[0-9]{2})\.csv\.gz/\1/')
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
-          elif [ "$DAYS" -ge 0 ] && [ $((DAYS % 3)) -eq 0 ]; then
+            echo "Manual trigger"
+          elif [ -z "$LAST" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "No previous snapshot found"
           else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "Not a run day (days since start = $DAYS)"
+            AGE=$(( ( $(date -u -d "$TODAY" +%s) - $(date -u -d "$LAST" +%s) ) / 86400 ))
+            echo "Last good snapshot: $LAST ($AGE days ago)"
+            if [ "$AGE" -ge 3 ]; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              echo "Not due yet"
+            fi
           fi
 
   # Stage 1: collect availability in 3 parallel batches
@@ -48,7 +66,9 @@ jobs:
       - name: Install deps
         run: pip install requests
       - name: Collect CNF/WL (batch ${{ matrix.batch }}/3)
-        run: python scripts/collect_cnf_wl.py --batch ${{ matrix.batch }} --total 3
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: python scripts/collect_cnf_wl.py --batch ${{ matrix.batch }} --total 3 --date ${{ needs.check_day.outputs.run_date }}
       - name: Commit batch CSV
         run: |
           git config user.name "github-actions[bot]"
@@ -64,10 +84,11 @@ jobs:
             done
           fi
 
-  # Stage 2: merge batch CSVs into one daily file + notify
+  # Stage 2: merge batch CSVs into one daily file + notify.
+  # always(): still merge the batches that worked when another batch failed.
   aggregate:
-    needs: collect
-    if: needs.check_day.outputs.run == 'true'
+    needs: [check_day, collect]
+    if: ${{ always() && needs.check_day.outputs.run == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -84,7 +105,7 @@ jobs:
       - name: Merge batches + notify
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-        run: python scripts/collect_cnf_wl.py --aggregate --total 3
+        run: python scripts/collect_cnf_wl.py --aggregate --total 3 --date ${{ needs.check_day.outputs.run_date }}
       - name: Commit merged CSV
         run: |
           git config user.name "github-actions[bot]"
@@ -101,10 +122,10 @@ jobs:
             done
           fi
 
-  # Failure alert
+  # Failure alert (any collect batch or the merge failed)
   notify_failure:
     needs: [collect, aggregate]
-    if: failure()
+    if: ${{ always() && (needs.collect.result == 'failure' || needs.aggregate.result == 'failure') }}
     runs-on: ubuntu-latest
     steps:
       - name: Notify failure
