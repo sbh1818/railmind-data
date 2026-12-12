@@ -2,7 +2,11 @@ name: CNF/WL Collector
 
 on:
   schedule:
-    - cron: '20 5 * * *'   # 05:20 UTC = 10:50 AM IST, daily (gated below). GitHub often starts it hours late.
+    # Three triggers a day. GitHub often starts scheduled runs many hours late; the gate below lets only
+    # the first one that is due actually collect, the others skip.
+    - cron: '20 5 * * *'    # 10:50 AM IST
+    - cron: '20 11 * * *'   # 04:50 PM IST
+    - cron: '20 17 * * *'   # 10:50 PM IST
   workflow_dispatch:        # manual trigger anytime
 
 permissions:

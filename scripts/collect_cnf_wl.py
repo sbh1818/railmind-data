@@ -30,7 +30,7 @@ import argparse
 import logging
 import re
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
@@ -54,6 +54,10 @@ CNF_DEFAULT_PARAMS = {
 }
 # classes we support fetching; filtered to each train's actual classes
 KNOWN_CLASSES = {"1A", "2A", "3A", "3E", "CC", "EC", "SL", "2S"}
+
+# ConfirmTkt works on Indian time. GitHub runners use UTC, so between 18:30 and 24:00 UTC their
+# "today" is still yesterday in India and the API rejects it ("start date cannot be in the past").
+IST = timezone(timedelta(hours=5, minutes=30))
 
 PAUSE = float(os.environ.get("CNF_PAUSE", "1.0"))
 JITTER = 0.6
@@ -153,8 +157,10 @@ def collect(batch, total, limit=None, date_iso=None):
     date_iso = date_iso or datetime.utcnow().strftime("%Y-%m-%d")
     suffix = "_test" if limit else f"_b{batch}"
     csv_path = OUT_DIR / f"cnf_wl_{date_iso}{suffix}.csv.gz"
-    start_date = datetime.now().strftime("%d-%m-%Y")
-    snap = datetime.now().isoformat()
+    now_ist = datetime.now(IST)
+    start_date = now_ist.strftime("%d-%m-%Y")          # today in India
+    today_ist = now_ist.date()
+    snap = datetime.now().isoformat()                   # unchanged: server (UTC) clock, as in older files
 
     logger.info(f"Batch {batch}/{total}: {len(trains)} trains | run date {date_iso}")
     ok = failed = rows = 0
@@ -194,7 +200,7 @@ def collect(batch, total, limit=None, date_iso=None):
                         try:
                             p = jdate.split("-")
                             jd = datetime(int(p[2]), int(p[1]), int(p[0]))
-                            dbj = (jd - datetime.now()).days
+                            dbj = (jd.date() - today_ist).days          # whole days from today (India) to the journey date
                             dow, mon, wknd = jd.weekday(), jd.month, jd.weekday() >= 5
                         except (ValueError, IndexError):
                             dbj = dow = mon = None
